@@ -9,7 +9,10 @@
 
 ملاحظة: لا تُخزَّن أي فيديوهات أو صور هنا إطلاقاً - القاعدة نصوص فقط.
 """
+import copy
 import logging
+import threading
+import time
 from datetime import datetime, timezone, timedelta
 
 from pymongo import MongoClient, ASCENDING
@@ -20,6 +23,68 @@ logger = logging.getLogger("db")
 
 _client = None
 _db = None
+
+# ---------- كاش بالذاكرة للقراءات المتكررة ----------
+# كل رسالة/زر كان يسوي عدة استعلامات لـ Atlas (رسالة، إعداد، لغة، حظر...)، وكل استعلام شبكة
+# (عشرات الميلي ثانية) يجمّد حلقة البوت. هنا نخزن النتائج بالذاكرة؛ أي تعديل يمر عبر دوال هذا الملف
+# يمسح المدخل المعني فوراً (البوت عملية وحدة)، و DB_CACHE_TTL_SECONDS فقط شبكة أمان. 0 = بدون كاش.
+_cache: dict = {}
+_cache_lock = threading.Lock()
+_CACHE_MISS = object()      # "ما لقينا بالكاش"
+_ABSENT = object()          # "القاعدة ما فيها هالقيمة" (نخزنه حتى الغياب ما يعيد الاستعلام)
+_CACHE_MAX_ENTRIES = 20000
+_now = time.monotonic
+
+
+def _cache_get(key):
+    ttl = config.DB_CACHE_TTL_SECONDS
+    if ttl <= 0:
+        return _CACHE_MISS
+    with _cache_lock:
+        item = _cache.get(key)
+        if item is None:
+            return _CACHE_MISS
+        stored_at, value = item
+        if _now() - stored_at > ttl:
+            _cache.pop(key, None)
+            return _CACHE_MISS
+        return value
+
+
+def _cache_put(key, value):
+    if config.DB_CACHE_TTL_SECONDS <= 0:
+        return
+    with _cache_lock:
+        if len(_cache) >= _CACHE_MAX_ENTRIES:
+            _cache.clear()  # صمام أمان: ما نخلي الكاش يكبر بلا حد
+        _cache[key] = (_now(), value)
+
+
+def _cache_drop(*keys):
+    with _cache_lock:
+        for key in keys:
+            _cache.pop(key, None)
+
+
+def cache_clear():
+    with _cache_lock:
+        _cache.clear()
+    _known_users.clear()
+    _failures_zero.clear()
+
+
+def _cached(key, loader):
+    value = _cache_get(key)
+    if value is _CACHE_MISS:
+        value = loader()
+        _cache_put(key, value)
+    return value
+
+
+# مستخدمين شفناهم (user_id -> (username, full_name)): نتجنب upsert لكل رسالة، ونحدّث اليوزر لو تغيّر
+_known_users: dict = {}
+# منصات عدّادها صفر اصلاً: نتجنب كتابة reset_failures بكل تحميل ناجح
+_failures_zero: set = set()
 
 # --- الرسائل الافتراضية (تُستخدم أول مرة فقط، بعدها تنقرأ وتتعدل من القاعدة) ---
 # كل مفتاح فيه نسختين: ar (عربي) و en (إنكليزي)
@@ -240,6 +305,10 @@ DEFAULT_MESSAGES = {
     "multi_links": {
         "ar": "📋 لقيت {count} روابط بالرسالة، راح انزلهن وحدة وحدة بالترتيب.",
         "en": "📋 Found {count} links in the message, I'll download them one by one in order.",
+    },
+    "too_many_links": {
+        "ar": "⚠️ الرسالة فيها روابط كثيرة. راح انزل أول {max} روابط بس، وتجاهلت {skipped}. ابعث الباقي بعد ما أخلص 🙏",
+        "en": "⚠️ Too many links in one message. I'll process the first {max} only and skipped {skipped}. Send the rest after I finish 🙏",
     },
     "verifying_link": {
         "ar": "🔎 جاري التحقق من الرابط...",
@@ -629,6 +698,64 @@ def _migrate_legacy_messages() -> int:
     return updated
 
 
+def _create_extra_indexes():
+    """فهارس تسرّع الاستعلامات وتمنع تكرار السجلات (upsert متزامن). كل فهرس لحاله: لو فشل فهرس
+    unique (غالباً بسبب سجلات مكررة قديمة) نسجل تحذير ونكمل بدل ما نوقف تشغيل البوت."""
+    specs = [
+        ("settings", [("key", ASCENDING)], {"unique": True}),
+        ("fallback_usage", [("user_id", ASCENDING), ("platform", ASCENDING), ("week", ASCENDING)], {"unique": True}),
+        ("failure_tracking", [("platform", ASCENDING)], {"unique": True}),
+        ("size_limit_hits", [("user_id", ASCENDING)], {"unique": True}),
+        ("size_limit_bypass", [("user_id", ASCENDING)], {"unique": True}),
+        ("x_link_bypass", [("user_id", ASCENDING)], {"unique": True}),
+        ("links", [("user_id", ASCENDING)], {}),
+    ]
+    for coll_name, keys, options in specs:
+        try:
+            _db[coll_name].create_index(keys, **options)
+        except Exception as e:
+            logger.warning(
+                "index on %s %s failed (%s) - for unique indexes this usually means duplicate "
+                "documents exist; clean them up and restart", coll_name, [k for k, _ in keys], e
+            )
+
+
+def _ensure_ttl_index(coll, field: str, days: int):
+    """يضمن فهرس TTL على حقل التاريخ: MongoDB يمسح السجلات الأقدم من `days` يوم تلقائياً.
+    days <= 0 = بدون TTL (نحتفظ بكل شي، ونبقي فهرس عادي على الحقل).
+    الفهرس العادي القديم (created_at_1) يتمسح اولاً لأن نفس الحقل ما ينفع له فهرسين بخيارات مختلفة."""
+    plain_name = f"{field}_1"
+    ttl_name = f"{field}_ttl"
+    existing = {ix["name"]: ix for ix in coll.list_indexes()}
+    if days <= 0:
+        if ttl_name in existing:
+            coll.drop_index(ttl_name)
+        if plain_name not in existing:
+            coll.create_index([(field, ASCENDING)], name=plain_name)
+        return
+    seconds = days * 86400
+    current = existing.get(ttl_name)
+    if current and current.get("expireAfterSeconds") == seconds:
+        return
+    if current:
+        coll.drop_index(ttl_name)  # المدة تغيّرت: نعيد إنشاءه
+    legacy = existing.get(plain_name)
+    if legacy is not None and "expireAfterSeconds" not in legacy:
+        coll.drop_index(plain_name)
+    coll.create_index([(field, ASCENDING)], name=ttl_name, expireAfterSeconds=seconds)
+    logger.info("TTL index on %s.%s = %s days", coll.name, field, days)
+
+
+def _cleanup_old_fallback_usage(keep_weeks: int = 8):
+    """عدّاد المحاولة البديلة الاسبوعي ينتهي معناه بنهاية الاسبوع، بس السجلات القديمة كانت تتراكم للأبد."""
+    cutoff = datetime.now(timezone.utc) - timedelta(weeks=keep_weeks)
+    iso = cutoff.isocalendar()
+    cutoff_key = f"{iso[0]}-W{iso[1]:02d}"
+    result = _db.fallback_usage.delete_many({"week": {"$lt": cutoff_key}})
+    if getattr(result, "deleted_count", 0):
+        logger.info("deleted %s old fallback_usage records", result.deleted_count)
+
+
 def init():
     """تهيئة الاتصال بقاعدة البيانات، تُستدعى مرة وحدة عند تشغيل البوت."""
     global _client, _db
@@ -636,26 +763,44 @@ def init():
         logger.warning("MONGO_URI مو محدد - ميزات القاعدة (رسائل قابلة للتعديل، إحصائيات...) متوقفة")
         return
 
-    _client = MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=8000)
-    _db = _client[config.MONGO_DB_NAME]
+    client = MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=8000)
 
-    # نتأكد الاتصال شغال
-    _client.admin.command("ping")
+    # نتأكد الاتصال شغال *قبل* ما نعيّن المتغيرات العامة. (قبل كان _db ينعيّن اولاً، فلو فشل
+    # الـ ping يبقى is_connected() = True والبوت يعلّق 8 ثواني بكل استدعاء بدل ما يرجع للرسائل الافتراضية.)
+    client.admin.command("ping")
+    _client = client
+    _db = client[config.MONGO_DB_NAME]
 
-    _db.messages.create_index("key", unique=True)
-    _db.users.create_index("user_id", unique=True)
-    _db.links.create_index([("created_at", ASCENDING)])
-    _db.banned_users.create_index("user_id", unique=True)
-    _db.disabled_platforms.create_index("platform", unique=True)
-    _db.stickers.create_index("key", unique=True)
+    try:
+        _db.messages.create_index("key", unique=True)
+        _db.users.create_index("user_id", unique=True)
+        _db.banned_users.create_index("user_id", unique=True)
+        _db.disabled_platforms.create_index("platform", unique=True)
+        _db.stickers.create_index("key", unique=True)
 
-    # نزرع الرسائل الافتراضية اذا مو موجودة (نسخة لكل لغة تحت مفتاح key_lang)
-    for key, versions in DEFAULT_MESSAGES.items():
-        for lang, text in versions.items():
-            doc_key = f"{key}_{lang}"
-            _db.messages.update_one(
-                {"key": doc_key}, {"$setOnInsert": {"key": doc_key, "text": text}}, upsert=True
-            )
+        # نزرع الرسائل الافتراضية اذا مو موجودة (نسخة لكل لغة تحت مفتاح key_lang)
+        for key, versions in DEFAULT_MESSAGES.items():
+            for lang, text in versions.items():
+                doc_key = f"{key}_{lang}"
+                _db.messages.update_one(
+                    {"key": doc_key}, {"$setOnInsert": {"key": doc_key, "text": text}}, upsert=True
+                )
+    except Exception:
+        # تهيئة ناقصة: نعتبر القاعدة غير متصلة بدل ما نكمل بحالة نص-نص
+        _client = None
+        _db = None
+        raise
+
+    # فهارس اضافية + TTL لسجل الروابط + تنظيف اسابيع قديمة: كلها غير حرجة (فشلها ما يوقف البوت)
+    _create_extra_indexes()
+    try:
+        _ensure_ttl_index(_db.links, "created_at", config.LINKS_RETENTION_DAYS)
+    except Exception:
+        logger.exception("links TTL index setup failed")
+    try:
+        _cleanup_old_fallback_usage()
+    except Exception:
+        logger.exception("fallback_usage cleanup failed")
 
     try:
         n = _migrate_legacy_messages()
@@ -670,6 +815,7 @@ def init():
     except Exception:
         logger.exception("failed to init wallet indexes")
 
+    cache_clear()
     logger.info("✅ اتصال MongoDB جاهز")
 
 
@@ -678,6 +824,14 @@ def is_connected() -> bool:
 
 
 # ---------- الرسائل ----------
+
+def _stored_message_text(doc_key: str) -> str | None:
+    """نص الرسالة المخزن بالقاعدة (او None لو ماكو) - مع كاش."""
+    def load():
+        doc = _db.messages.find_one({"key": doc_key}, {"text": 1})
+        return doc["text"] if doc and doc.get("text") else None
+    return _cached(("msg", doc_key), load)
+
 
 def get_message(key: str, lang: str = "ar", **kwargs) -> str:
     """يجيب رسالة من القاعدة بلغة معينة (او الافتراضية اذا القاعدة غير متصلة) ويعبي المتغيرات.
@@ -689,18 +843,27 @@ def get_message(key: str, lang: str = "ar", **kwargs) -> str:
     text = versions.get(lang) or versions.get("ar", "")
 
     if is_connected():
-        doc = _db.messages.find_one({"key": f"{key}_{lang}"})
-        if doc and doc.get("text"):
-            text = doc["text"]
+        stored = _stored_message_text(f"{key}_{lang}")
+        if stored:
+            text = stored
         elif lang != "ar":
             # اذا مو موجودة نسخة بهذي اللغة بالقاعدة، نرجع للعربي كافتراضي
-            doc_ar = _db.messages.find_one({"key": f"{key}_ar"})
-            if doc_ar and doc_ar.get("text"):
-                text = doc_ar["text"]
+            stored_ar = _stored_message_text(f"{key}_ar")
+            if stored_ar:
+                text = stored_ar
 
     try:
         return text.format(**kwargs) if kwargs else text
-    except (KeyError, IndexError):
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+        # نص معدّل من الأدمن فيه قوس { او } ناقص/غلط (ValueError) او متغير مو موجود: بدل ما ينهار
+        # المعالج، نجرب النص الافتراضي، واذا بعد ما ينفع نرجع النص كما هو.
+        logger.warning("message %s_%s has an invalid format string - using the default text", key, lang)
+        default = versions.get(lang) or versions.get("ar", "")
+        if default and default != text:
+            try:
+                return default.format(**kwargs) if kwargs else default
+            except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+                pass
         return text
 
 
@@ -710,6 +873,7 @@ def set_message(key: str, text: str, lang: str = "ar") -> bool:
     if lang not in ("ar", "en"):
         lang = "ar"
     _db.messages.update_one({"key": f"{key}_{lang}"}, {"$set": {"text": text}}, upsert=True)
+    _cache_drop(("msg", f"{key}_{lang}"))
     return True
 
 
@@ -726,14 +890,17 @@ def get_sticker(key: str) -> str | None:
     """يرجع file_id للستيكر المحدد، او None اذا مو محدد."""
     if not is_connected():
         return None
-    doc = _db.stickers.find_one({"key": key})
-    return doc.get("file_id") if doc else None
+    def load():
+        doc = _db.stickers.find_one({"key": key})
+        return doc.get("file_id") if doc else None
+    return _cached(("stk", key), load)
 
 
 def set_sticker(key: str, file_id: str) -> bool:
     if not is_connected():
         return False
     _db.stickers.update_one({"key": key}, {"$set": {"file_id": file_id}}, upsert=True)
+    _cache_drop(("stk", key))
     return True
 
 
@@ -741,6 +908,7 @@ def remove_sticker(key: str) -> bool:
     if not is_connected():
         return False
     _db.stickers.delete_one({"key": key})
+    _cache_drop(("stk", key))
     return True
 
 
@@ -749,14 +917,21 @@ def remove_sticker(key: str) -> bool:
 def get_setting(key: str, default=False):
     if not is_connected():
         return default
-    doc = _db.settings.find_one({"key": key})
-    return doc.get("value", default) if doc else default
+    def load():
+        doc = _db.settings.find_one({"key": key})
+        return doc["value"] if doc and "value" in doc else _ABSENT
+    value = _cached(("set", key), load)
+    if value is _ABSENT:
+        return default
+    # قوائم/قواميس (مثل باقات الشراء): نرجع نسخة حتى تعديل المستدعي ما يخرّب الكاش
+    return copy.deepcopy(value) if isinstance(value, (list, dict)) else value
 
 
 def set_setting(key: str, value):
     if not is_connected():
         return False
     _db.settings.update_one({"key": key}, {"$set": {"value": value}}, upsert=True)
+    _cache_drop(("set", key))
     return True
 
 
@@ -766,6 +941,7 @@ def record_failure(platform: str) -> int:
     """يسجل فشل جديد لمنصة، يرجع عدد الفشل المتتالي الحالي."""
     if not is_connected():
         return 0
+    _failures_zero.discard(platform)
     doc = _db.failure_tracking.find_one_and_update(
         {"platform": platform},
         {"$inc": {"consecutive_failures": 1}},
@@ -778,9 +954,12 @@ def record_failure(platform: str) -> int:
 def reset_failures(platform: str):
     if not is_connected():
         return
+    if platform in _failures_zero:
+        return  # العداد صفر اصلاً: ما نكتب بالقاعدة بكل تحميل ناجح
     _db.failure_tracking.update_one(
         {"platform": platform}, {"$set": {"consecutive_failures": 0}}, upsert=True
     )
+    _failures_zero.add(platform)
 
 
 # ---------- المستخدمين ----------
@@ -789,18 +968,21 @@ def upsert_user(user_id: int, username: str, full_name: str) -> bool:
     """يسجل المستخدم اذا جديد، يرجع True اذا كان جديد فعلاً."""
     if not is_connected():
         return False
+    # شفناه قبل وبنفس اليوزر/الاسم: ما نحتاج نكتب بالقاعدة (كانت تنكتب مع كل رسالة)
+    if _known_users.get(user_id) == (username, full_name):
+        return False
+    # $set لليوزر/الاسم حتى يتحدّثون لو تغيّروا (قبل كانوا ينحفظون مرة وحدة بالإنشاء فقط)
     result = _db.users.update_one(
         {"user_id": user_id},
         {
-            "$setOnInsert": {
-                "user_id": user_id,
-                "username": username,
-                "full_name": full_name,
-                "joined_at": datetime.now(timezone.utc),
-            }
+            "$set": {"username": username, "full_name": full_name},
+            "$setOnInsert": {"user_id": user_id, "joined_at": datetime.now(timezone.utc)},
         },
         upsert=True,
     )
+    if len(_known_users) >= 50000:
+        _known_users.clear()
+    _known_users[user_id] = (username, full_name)
     return result.upserted_id is not None
 
 
@@ -853,16 +1035,20 @@ def get_user_pref(user_id: int, key: str, default=None):
     """يرجع تفضيل شخصي للمستخدم (مثل show_post_info, verify_link). None يعني ما حدده - يستخدم الافتراضي العام."""
     if not is_connected():
         return default
-    info = _db.users.find_one({"user_id": user_id}, {f"prefs.{key}": 1})
-    if not info or "prefs" not in info:
-        return default
-    return info["prefs"].get(key, default)
+    def load():
+        info = _db.users.find_one({"user_id": user_id}, {f"prefs.{key}": 1})
+        if not info or "prefs" not in info or key not in info["prefs"]:
+            return _ABSENT
+        return info["prefs"][key]
+    value = _cached(("pref", user_id, key), load)
+    return default if value is _ABSENT else value
 
 
 def set_user_pref(user_id: int, key: str, value):
     if not is_connected():
         return False
     _db.users.update_one({"user_id": user_id}, {"$set": {f"prefs.{key}": value}}, upsert=True)
+    _cache_drop(("pref", user_id, key))
     return True
 
 
@@ -887,18 +1073,20 @@ def ban_user(user_id: int):
         {"$set": {"user_id": user_id, "banned_at": datetime.now(timezone.utc)}},
         upsert=True,
     )
+    _cache_drop(("ban", user_id))
 
 
 def unban_user(user_id: int):
     if not is_connected():
         return
     _db.banned_users.delete_one({"user_id": user_id})
+    _cache_drop(("ban", user_id))
 
 
 def is_banned(user_id: int) -> bool:
     if not is_connected():
         return False
-    return _db.banned_users.find_one({"user_id": user_id}) is not None
+    return _cached(("ban", user_id), lambda: _db.banned_users.find_one({"user_id": user_id}) is not None)
 
 
 # ---------- لمت حجم الملفات (تقليل البندويث بعد تحميل ملف كبير) ----------
@@ -945,18 +1133,20 @@ def add_size_limit_bypass(user_id: int):
         {"$set": {"user_id": user_id, "added_at": datetime.now(timezone.utc)}},
         upsert=True,
     )
+    _cache_drop(("slb", user_id))
 
 
 def remove_size_limit_bypass(user_id: int):
     if not is_connected():
         return
     _db.size_limit_bypass.delete_one({"user_id": user_id})
+    _cache_drop(("slb", user_id))
 
 
 def is_size_limit_bypassed(user_id: int) -> bool:
     if not is_connected():
         return False
-    return _db.size_limit_bypass.find_one({"user_id": user_id}) is not None
+    return _cached(("slb", user_id), lambda: _db.size_limit_bypass.find_one({"user_id": user_id}) is not None)
 
 
 def list_size_limit_bypass(limit: int = 50) -> list[int]:
@@ -977,18 +1167,20 @@ def add_x_bypass(user_id: int):
         {"$set": {"user_id": user_id, "added_at": datetime.now(timezone.utc)}},
         upsert=True,
     )
+    _cache_drop(("xb", user_id))
 
 
 def remove_x_bypass(user_id: int):
     if not is_connected():
         return
     _db.x_link_bypass.delete_one({"user_id": user_id})
+    _cache_drop(("xb", user_id))
 
 
 def is_x_bypassed(user_id: int) -> bool:
     if not is_connected():
         return False
-    return _db.x_link_bypass.find_one({"user_id": user_id}) is not None
+    return _cached(("xb", user_id), lambda: _db.x_link_bypass.find_one({"user_id": user_id}) is not None)
 
 
 def list_x_bypass(limit: int = 50) -> list[int]:
@@ -1005,18 +1197,20 @@ def disable_platform(platform: str):
     _db.disabled_platforms.update_one(
         {"platform": platform}, {"$set": {"platform": platform}}, upsert=True
     )
+    _cache_drop(("pdis", platform))
 
 
 def enable_platform(platform: str):
     if not is_connected():
         return
     _db.disabled_platforms.delete_one({"platform": platform})
+    _cache_drop(("pdis", platform))
 
 
 def is_platform_disabled(platform: str) -> bool:
     if not is_connected():
         return False
-    return _db.disabled_platforms.find_one({"platform": platform}) is not None
+    return _cached(("pdis", platform), lambda: _db.disabled_platforms.find_one({"platform": platform}) is not None)
 
 
 # ---------- استهلاك المحاولة البديلة الأسبوعي (عبر TikHub) ----------
