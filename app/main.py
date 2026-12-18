@@ -14,7 +14,9 @@ def main():
 
     app = build_application()
     print("🤖 البوت شغال...")
-    app.run_polling(drop_pending_updates=True)
+    # drop_pending_updates=False: ما نرمي التحديثات المعلقة، حتى ما تضيع دفعة (successful_payment)
+    # وصلت والبوت ينعاد تشغيله. الرسائل القديمة تنتجاهل بـ _is_stale_message (STALE_MESSAGE_SECONDS).
+    app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
