@@ -11,6 +11,8 @@
 import logging
 from datetime import datetime, timezone
 
+from pymongo.errors import DuplicateKeyError
+
 from . import db
 
 logger = logging.getLogger("wallet")
@@ -224,11 +226,19 @@ def add_purchase(user_id: int, platform: str, credits: int, stars: int, charge_i
             "credits": credits, "stars": stars, "charge_id": charge_id,
             "refunded": False, "created_at": _now(),
         })
-    except Exception as e:
-        if "duplicate" in str(e).lower() or "E11000" in str(e):
-            return False, get_balance(user_id, platform)
+    except DuplicateKeyError:
+        # نفس charge_id انسجل من قبل = دفعة مكررة
+        return False, get_balance(user_id, platform)
+    try:
+        return True, _inc_balance(user_id, platform, credits)
+    except Exception:
+        # سجل الشراء انكتب بس الرصيد ما انضاف: نمسح السجل حتى ما يبقى "شراء وهمي" يتحسب بالإيرادات
+        # ويمنع أي إعادة معالجة لنفس charge_id. الخطأ يطلع لـ payments اللي تبلغ الأدمن.
+        try:
+            _db().transactions.delete_one({"type": "purchase", "charge_id": charge_id})
+        except Exception:
+            logger.exception("failed to roll back purchase record for charge_id=%s", charge_id)
         raise
-    return True, _inc_balance(user_id, platform, credits)
 
 
 def gift(user_id: int, platform: str, credits: int, admin_id: int, note: str = "") -> int:
