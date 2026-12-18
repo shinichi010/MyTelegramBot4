@@ -29,7 +29,7 @@ DB_CACHE_TTL_SECONDS = int(os.environ.get("DB_CACHE_TTL_SECONDS", "60"))
 # --- كم يوم نحتفظ بسجل الروابط (collection links) قبل ما MongoDB يمسحه تلقائياً (TTL index).
 # تنبيه: احصائيات "عدد الروابط" و"أكثر المستخدمين" تحسب من هذا السجل، فتصير ضمن هذي المدة بس.
 # 0 = نحتفظ بكل شي للأبد (بدون TTL). ---
-LINKS_RETENTION_DAYS = int(os.environ.get("LINKS_RETENTION_DAYS", "180"))
+LINKS_RETENTION_DAYS = int(os.environ.get("LINKS_RETENTION_DAYS", "0"))
 
 # --- كم ثانية نحتفظ بنتيجة yt-dlp extract_info (بدون تحميل) حتى التحقق/الجودات/المعاينة/الرابط
 # المباشر لنفس الرابط تستخدم استخراج واحد بدل 3-4. 0 = بدون كاش. ---
