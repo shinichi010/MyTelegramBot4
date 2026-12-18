@@ -17,7 +17,7 @@ import logging
 
 import requests
 
-from . import config
+from . import config, limits
 
 logger = logging.getLogger("wechat")
 
@@ -114,6 +114,77 @@ def _is_temporary_download_error(e: Exception) -> bool:
                           _IncompleteDownload))
 
 
+class _StreamingMultipart:
+    """جسم multipart/form-data يقرأ الملف على دفعات صغيرة (file-like).
+
+    requests لما نعطيه files={...} يبني الجسم كله بالرام (ملف 250 ميكا = 250 ميكا رام). هنا
+    نعطيه data=<هذا الكائن> مع Content-Length جاهز (__len__) فيرسله بالـ streaming."""
+
+    def __init__(self, file_path: str, file_field: str, filename: str, fields: dict):
+        self.boundary = uuid.uuid4().hex
+        b = self.boundary
+        head = "".join(
+            f'--{b}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+            for name, value in fields.items()
+        )
+        head += (
+            f'--{b}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n"
+        )
+        self._head = head.encode("utf-8")
+        self._tail = f"\r\n--{b}--\r\n".encode("utf-8")
+        self._file = open(file_path, "rb")
+        self._len = len(self._head) + os.path.getsize(file_path) + len(self._tail)
+        self._stage = 0  # 0 = المقدمة، 1 = الملف، 2 = الخاتمة، 3 = انتهى
+        self._off = 0
+
+    @property
+    def content_type(self) -> str:
+        return f"multipart/form-data; boundary={self.boundary}"
+
+    def __len__(self) -> int:
+        return self._len
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = self._len
+        out = bytearray()
+        while len(out) < size and self._stage < 3:
+            want = size - len(out)
+            if self._stage == 0:
+                chunk = self._head[self._off:self._off + want]
+                self._off += len(chunk)
+                out += chunk
+                if self._off >= len(self._head):
+                    self._stage, self._off = 1, 0
+            elif self._stage == 1:
+                chunk = self._file.read(want)
+                if not chunk:
+                    self._stage = 2
+                else:
+                    out += chunk
+            else:
+                chunk = self._tail[self._off:self._off + want]
+                self._off += len(chunk)
+                out += chunk
+                if self._off >= len(self._tail):
+                    self._stage = 3
+        return bytes(out)
+
+    def __iter__(self):
+        while True:
+            chunk = self.read(64 * 1024)
+            if not chunk:
+                return
+            yield chunk
+
+    def close(self):
+        try:
+            self._file.close()
+        except Exception:
+            pass
+
+
 def _download_encrypted(url: str, dest: str):
     """ينزل الفيديو المشفر لـ dest مع إعادة محاولة محدودة للأخطاء المؤقتة. كل محاولة تبدأ من الصفر
     (الملف الجزئي ينحذف) حتى ما يتلخبط المحتوى، وعند الفشل النهائي ما يبقى ملف جزئي بالقرص."""
@@ -126,12 +197,8 @@ def _download_encrypted(url: str, dest: str):
                     expected = int(r.headers.get("Content-Length") or 0)
                 except ValueError:
                     expected = 0
-                written = 0
-                with open(dest, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=1024 * 256):
-                        if chunk:
-                            f.write(chunk)
-                            written += len(chunk)
+                # فحص الحجم (Content-Length + اثناء النزول) ويمسح الجزئي لو تجاوز الحد
+                written = limits.stream_to_file(r, dest)
             if written == 0:
                 raise _IncompleteDownload("سيرفر ويشات رجع ملف فاضي")
             if expected and written < expected:
@@ -170,28 +237,42 @@ def download_and_decrypt(share_url: str) -> tuple[str, dict]:
     last_err = None
     try:
         for attempt in range(1, DECRYPT_ATTEMPTS + 1):
+            body = None
             try:
-                with open(encrypted_path, "rb") as f:
-                    resp = requests.post(
-                        f"{config.WECHAT_DECRYPT_API_URL}/api/decrypt",
-                        files={"video": f},
-                        data={"decode_key": str(media["decode_key"])},
-                        timeout=DECRYPT_TIMEOUT,
-                    )
-                resp.raise_for_status()
-                if not resp.content:
+                # الرفع والاستلام بالـ streaming: الفيديو (لحد 250 ميكا) ما ينحمّل كله بالرام
+                body = _StreamingMultipart(
+                    encrypted_path, "video", os.path.basename(encrypted_path),
+                    {"decode_key": str(media["decode_key"])},
+                )
+                with requests.post(
+                    f"{config.WECHAT_DECRYPT_API_URL}/api/decrypt",
+                    data=body,
+                    headers={"Content-Type": body.content_type},
+                    timeout=DECRYPT_TIMEOUT,
+                    stream=True,
+                ) as resp:
+                    resp.raise_for_status()
+                    written = limits.stream_to_file(resp, decrypted_path)
+                if written == 0:
                     raise ValueError("خدمة فك التشفير رجعت ملف فاضي")
-                with open(decrypted_path, "wb") as f:
-                    f.write(resp.content)
                 last_err = None
                 break
+            except limits.FileTooLargeError:
+                raise  # الملف كبير: ما تفيد إعادة المحاولة
             except Exception as e:
                 last_err = e
+                _remove_quietly(decrypted_path)
                 logger.warning("wechat decrypt attempt %s/%s failed: %s", attempt, DECRYPT_ATTEMPTS, e)
                 if attempt < DECRYPT_ATTEMPTS:
                     time.sleep(DECRYPT_BACKOFF_SEC * attempt)
+            finally:
+                if body is not None:
+                    body.close()
         if last_err is not None:
             raise last_err
+    except BaseException:
+        _remove_quietly(decrypted_path)  # ما نخلي ملف مفكوك جزئي على القرص عند الفشل
+        raise
     finally:
         if os.path.exists(encrypted_path):
             os.remove(encrypted_path)
