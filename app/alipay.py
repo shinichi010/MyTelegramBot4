@@ -19,7 +19,7 @@ from urllib.parse import unquote, urljoin
 
 import requests
 
-from . import config
+from . import config, limits
 
 logger = logging.getLogger("alipay")
 
@@ -356,6 +356,14 @@ def _download_file(video_url: str, dest: str):
             if any(t in ctype for t in ("text/html", "application/json", "mpegurl")):
                 raise _StaleUrl(f"unexpected Content-Type: {ctype}")
 
+            limit = limits.get_max_bytes()
+            try:
+                declared = int(resp.headers.get("Content-Length") or 0)
+            except ValueError:
+                declared = 0
+            if declared > limit:
+                raise limits.FileTooLargeError(declared, limit)
+
             written = 0
             first_chunk = b""
             with open(dest, "wb") as f:
@@ -364,8 +372,10 @@ def _download_file(video_url: str, dest: str):
                         continue
                     if not first_chunk:
                         first_chunk = chunk[:16]
-                    f.write(chunk)
                     written += len(chunk)
+                    if written > limit:
+                        raise limits.FileTooLargeError(written, limit)
+                    f.write(chunk)
     except (requests.Timeout, requests.ConnectionError) as e:
         raise _Retryable(f"video download interrupted: {e}")
 
