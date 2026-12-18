@@ -1,6 +1,8 @@
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -10,10 +12,16 @@ from telegram.ext import (
     MessageHandler, CallbackQueryHandler, ContextTypes, filters, PreCheckoutQueryHandler,
 )
 
-from . import config, downloader, db, tikhub, wechat, wallet, payments, admin_wallet
+from . import config, downloader, db, tikhub, wechat, wallet, payments, admin_wallet, limits
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("bot")
+
+# httpx/httpcore يطبعون كل طلب HTTP بمستوى INFO ومعاه الرابط الكامل، والرابط فيه BOT_TOKEN
+# (…/bot<TOKEN>/getUpdates) - يعني التوكن ينكتب بـ Render Logs كل كم ثانية. نرفع مستواهم
+# لـ WARNING حتى ما ينطبع. (لا ترجعهم لـ INFO أبداً.)
+for _noisy_logger in ("httpx", "httpcore"):
+    logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
 
 # تخزين مؤقت بالذاكرة: id قصير -> الرابط (لأن callback_data محدود بـ 64 بايت)
 PENDING: dict[str, str] = {}
@@ -84,6 +92,7 @@ EDITABLE_MESSAGES = {
     "file_too_large": "الملف كبير جداً",
     "queue_wait": "انتظار بالطابور",
     "multi_links": "عدة روابط بالرسالة",
+    "too_many_links": "روابط اكثر من المسموح",
     "verifying_link": "جاري التحقق من الرابط",
     "link_verify_failed": "فشل التحقق من الرابط",
     "retrying": "جاري إعادة المحاولة",
@@ -162,6 +171,7 @@ MESSAGE_VARIABLE_HINTS = {
     "fallback_confirm": "المتغيرات: `{platform}` اسم المنصة، `{free_left}` المجانية المتبقية، `{paid_balance}` الرصيد المدفوع.",
     "fallback_no_credit": "المتغير: `{platform}` — اسم المنصة.",
     "multi_links": "المتغير: `{count}` — عدد الروابط.",
+    "too_many_links": "المتغيرات: `{max}` الحد الأقصى، `{skipped}` عدد الروابط المتجاهلة.",
     "free_failed_offer": "المتغيرات: `{free_left}` المجانية المتبقية، `{free_limit}` الحد الأسبوعي، `{paid_balance}` الرصيد المدفوع.",
     "free_failed_no_credit": "المتغير: `{free_limit}` — الحد الأسبوعي للمحاولات المجانية.",
     "low_balance_one": "المتغير: `{platform}` — اسم المنصة.",
@@ -254,6 +264,49 @@ PLATFORM_LABELS = (
 
 def _is_admin(user_id: int) -> bool:
     return bool(config.ADMIN_CHAT_ID) and str(user_id) == str(config.ADMIN_CHAT_ID)
+
+
+def _access_block_key(user_id: int) -> str | None:
+    """يرجع مفتاح رسالة المنع ('user_banned' او 'maintenance_mode') لو المستخدم ممنوع هسه،
+    او None لو مسموح. الأدمن دائماً مسموح. نفس الفحص يُستخدم بكل نقاط الدخول (رسائل،
+    Deep Link، أزرار) حتى المحظور ما يتخطى الحظر بأي طريق."""
+    if _is_admin(user_id):
+        return None
+    if db.is_banned(user_id):
+        return "user_banned"
+    if db.get_setting("maintenance_mode", False):
+        return "maintenance_mode"
+    return None
+
+
+async def _reject_if_blocked(query) -> bool:
+    """للأزرار (callback): لو المستخدم محظور/الصيانة شغالة يعرض له تنبيه ويرجع True (يعني وقّف).
+    لازم تنادى *قبل* query.answer() لأن تليگرام يقبل جواب واحد بس لكل ضغطة."""
+    key = _access_block_key(query.from_user.id)
+    if not key:
+        return False
+    try:
+        text = db.get_message(key, _lang(query.from_user.id))
+        await query.answer(text[:190], show_alert=True)  # حد نص التنبيه 200 حرف
+    except Exception:
+        logger.debug("failed to show block alert (ignored)")
+    return True
+
+
+def _is_stale_message(update: Update) -> bool:
+    """رسالة قديمة وصلت متأخرة (مثلاً تراكمت والبوت كان منطفي/ينعاد تشغيله). نتجاهلها حتى ما
+    ينفذ البوت روابط قديمة فجأة. (بدل drop_pending_updates اللي كان يرمي حتى تحديثات الدفع.)
+    STALE_MESSAGE_SECONDS=0 يلغي الفحص."""
+    limit = config.STALE_MESSAGE_SECONDS
+    if limit <= 0:
+        return False
+    msg = update.effective_message
+    sent_at = getattr(msg, "date", None)
+    if not isinstance(sent_at, datetime):
+        return False
+    if sent_at.tzinfo is None:
+        sent_at = sent_at.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - sent_at).total_seconds() > limit
 
 
 def _post_info_enabled(user_id: int) -> bool:
@@ -627,13 +680,22 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # دعم Deep Link: t.me/البوت?start=رابط_مشفر_base64 يبدأ التحميل تلقائياً (يتخطى اختيار اللغة)
     if context.args:
-        url = _decode_deep_link(context.args[0])
-        if url:
-            platform = downloader.detect_platform(url) or ("wechat" if wechat.detect(url) else None)
-            if platform:
-                user = update.effective_user
-                await _process_single_link(update, context, user, platform, url)
-                return
+        if _is_stale_message(update):
+            return
+        user = update.effective_user
+        # الـ Deep Link لازم يمر بنفس فحوصات الرسالة العادية (حظر + صيانة)
+        block_key = _access_block_key(user.id)
+        if block_key:
+            await update.message.reply_text(db.get_message(block_key, _lang(user.id)))
+            return
+        decoded = _decode_deep_link(context.args[0])
+        # نمرره على نفس مستخرج الروابط المستخدم بالرسائل: يرجع بس الجزء اللي يطابق منصة مدعومة
+        # (بدل ما نمرر النص الكامل لـ yt-dlp - كان يخلي أي رابط يحتوي x.com/ بأي مكانه يتحمل).
+        links = _extract_all_links(decoded) if decoded else []
+        if links:
+            platform, url = links[0]
+            await _process_single_link(update, context, user, platform, url)
+            return
         await update.message.reply_text(db.get_message("deeplink_invalid", _lang(update.effective_user.id)))
         return
 
@@ -1634,6 +1696,8 @@ async def handle_admin_sticker(update: Update, context: ContextTypes.DEFAULT_TYP
 # ==================== الرسائل العادية ====================
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if _is_stale_message(update):
+        return
     user = update.effective_user
     raw_text = update.message.text or ""
 
@@ -1726,9 +1790,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # استلم الرابط. الرابط يبدّله لاحقاً لرياكشن النجاح/الفشل بعد ما تنحسم النتيجة.
     await _set_link_reaction(context, update.message, "received")
 
+    # نشيل الروابط المكررة بنفس الرسالة ونحدد العدد الأقصى (الأدمن معفى) - حتى رسالة وحدة
+    # فيها عشرات الروابط ما تشغل البوت ساعات.
+    links = list(dict.fromkeys(links))
+    max_links = config.MAX_LINKS_PER_MESSAGE
+    skipped = 0
+    if max_links > 0 and len(links) > max_links and not _is_admin(user.id):
+        skipped = len(links) - max_links
+        links = links[:max_links]
+
     if len(links) > 1:
         await update.message.reply_text(
             db.get_message("multi_links", _lang(user.id), count=len(links))
+        )
+    if skipped:
+        await update.message.reply_text(
+            db.get_message("too_many_links", _lang(user.id), max=max_links, skipped=skipped)
         )
 
     for platform, url in links:
@@ -1947,6 +2024,8 @@ async def _send_error_with_retry(context, chat_id: int, msg, error: str, url: st
 
 async def handle_retry(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if await _reject_if_blocked(query):
+        return
     await query.answer()
 
     try:
@@ -2089,6 +2168,8 @@ async def _show_fallback_prompt(context, chat_id: int, user, url: str, platform:
 async def handle_fallback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """يعالج زر 'محاولة بديلة' - يعرض التأكيد (او الشراء لو ما عنده رصيد)."""
     query = update.callback_query
+    if await _reject_if_blocked(query):
+        return
     await query.answer()
     lang = _lang(query.from_user.id)
 
@@ -2188,6 +2269,12 @@ async def _run_fallback_download(update, context, user, chat_id: int, url: str, 
             await _check_tikhub_balance(context)
         except Exception:
             logger.exception("tikhub balance check failed (ignored)")
+    except limits.FileTooLargeError:
+        # أكبر من الحد: مو فشل، وما ينخصم رصيد (الخصم بعد نجاح الإرسال فقط)
+        try:
+            await status.edit_text(db.get_message("file_too_large", lang, max_size=_max_file_size_mb()))
+        except Exception:
+            pass
     except Exception as e:
         logger.exception(f"{platform} fallback download failed")
         text = db.get_message("fallback_failed", lang)
@@ -2250,6 +2337,8 @@ async def _maybe_low_balance_hint(context, chat_id: int, user, platform: str):
 async def handle_fallback_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """يعالج زر 'استخدم المحاولة' - ينفذ التحميل الفعلي عبر TikHub API."""
     query = update.callback_query
+    if await _reject_if_blocked(query):
+        return
     await query.answer()
 
     try:
@@ -2615,6 +2704,15 @@ async def _handle_auto_download(update: Update, context: ContextTypes.DEFAULT_TY
         except Exception:
             logger.exception("failed to send post info after successful auto-download (ignored)")
         await _report_success_to_dev(context, "تحميل فيديو", update.effective_user, platform, url, "مجاني", files)
+    except limits.FileTooLargeError:
+        # اكتشفنا اثناء التحميل إن الحجم أكبر من الحد: نوقف بدري ونعرض "الملف كبير" (مو فشل، بدون إعادة محاولة)
+        await _cancel_status_timer(slow_status_task)
+        try:
+            await msg.edit_text(db.get_message("file_too_large", lang, max_size=_max_file_size_mb()))
+        except Exception:
+            pass
+        if fail_count == 0:
+            await _set_link_reaction(context, update.message, "failure")
     except Exception as e:
         await _cancel_status_timer(slow_status_task)  # لا نكتب فوق رسالة الخطأ وأزرارها
         logger.exception(f"{platform} download failed")
@@ -2659,6 +2757,8 @@ async def _offer_direct_link(query, lang: str, direct_url: str):
 
 async def handle_quality_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if await _reject_if_blocked(query):
+        return
     await query.answer()
     lang = _lang(query.from_user.id)
 
@@ -2771,6 +2871,26 @@ async def handle_quality_choice(update: Update, context: ContextTypes.DEFAULT_TY
             context, "تحميل صوت (MP3)" if is_audio else "تحميل فيديو",
             query.from_user, platform, url, "مجاني", files,
         )
+    except limits.FileTooLargeError:
+        # أكبر من حد الحجم (اكتشفناه اثناء التحميل). X: لو الرابط المباشر مفعّل نعرضه بدل "كبير جداً"
+        # (نفس السلوك السابق: كان الملف يتحمل كامل وبعدين يتعرض الرابط المباشر).
+        offered = False
+        if (not is_audio and platform == "x" and db.get_setting("direct_link_enabled", True)
+                and not _x_direct_link_bypass(query.from_user.id)):
+            try:
+                direct_url = await downloader.get_direct_url(url, platform, height)
+                if direct_url:
+                    await _offer_direct_link(query, lang, direct_url)
+                    await _set_link_reaction(context, original_msg, "success")
+                    offered = True
+            except Exception:
+                logger.exception("direct link after size abort failed")
+        if not offered:
+            try:
+                await query.edit_message_text(db.get_message("file_too_large", lang, max_size=_max_file_size_mb()))
+            except Exception:
+                pass
+            await _set_link_reaction(context, original_msg, "failure")
     except Exception as e:
         logger.exception(f"{platform} download failed")
         await _record_download_failure(context, platform, str(e))
@@ -2785,21 +2905,29 @@ async def handle_quality_choice(update: Update, context: ContextTypes.DEFAULT_TY
 async def _send_file(update, context, path: str, chat_id=None, display_name: str = None):
     chat_id = chat_id or update.effective_chat.id
     lower = path.lower()
+    # مع local_mode (الافتراضي) نمرر *مسار* الملف فيقراه سيرفر Local Bot API مباشرة من القرص:
+    # الفيديو ما ينحمّل بالرام ابداً. (قبل كان open(...) يخلي مكتبة البوت تقرا الملف كله بالرام.)
+    # الوقت كله هسه "انتظار رد" من السيرفر المحلي، فنرفع مهلة القراءة والكتابة لهالطلب بالذات.
+    timeouts = {
+        "read_timeout": config.UPLOAD_TIMEOUT_SECONDS,
+        "write_timeout": config.UPLOAD_TIMEOUT_SECONDS,
+    }
     if lower.endswith((".jpg", ".jpeg", ".png", ".webp")):
-        with open(path, "rb") as f:
-            await context.bot.send_photo(chat_id, f)
+        await context.bot.send_photo(chat_id, Path(path).absolute(), **timeouts)
     elif lower.endswith((".mp3", ".m4a", ".ogg")):
+        # الصوت ملفات صغيرة: نفتحه كملف حتى يبقى filename (اسم العرض) شغال - مع file:// الاسم يضيع
         filename = f"{display_name}.mp3" if display_name else None
         with open(path, "rb") as f:
-            await context.bot.send_audio(chat_id, f, filename=filename)
+            await context.bot.send_audio(chat_id, f, filename=filename, **timeouts)
     else:
-        with open(path, "rb") as f:
-            await context.bot.send_video(chat_id, f, supports_streaming=True)
+        await context.bot.send_video(chat_id, Path(path).absolute(), supports_streaming=True, **timeouts)
 
 
 async def handle_audio_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """يعالج زر 'حمل الصوت بس' اللي يطلع بعد تحميل فيديو دويين."""
     query = update.callback_query
+    if await _reject_if_blocked(query):
+        return
     await query.answer()
     lang = _lang(query.from_user.id)
 
@@ -2831,6 +2959,11 @@ async def handle_audio_request(update: Update, context: ContextTypes.DEFAULT_TYP
             await _send_file(update, context, path, chat_id=chat_id, display_name=display_name)
         _maybe_trigger_size_limit(query.from_user.id, _total_size(files))
         await _report_success_to_dev(context, "تحميل صوت (MP3)", update.effective_user, platform, url, "مجاني", files)
+    except limits.FileTooLargeError:
+        try:
+            await status.edit_text(db.get_message("file_too_large", lang, max_size=_max_file_size_mb()))
+        except Exception:
+            pass
     except Exception as e:
         logger.exception("audio download failed")
         report_id = await _report_error_to_dev(context, "تحميل صوت (MP3)", update.effective_user, platform, url, str(e))
@@ -2840,12 +2973,13 @@ async def handle_audio_request(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 def build_application() -> Application:
+    limits.set_provider(_max_file_size_bytes)  # حد الحجم القابل للتعديل من /admin لكل وحدات التحميل
     app = (
         ApplicationBuilder()
         .token(config.BOT_TOKEN)
         .base_url(config.BASE_URL)
         .base_file_url(config.BASE_FILE_URL)
-        .local_mode(False)
+        .local_mode(config.LOCAL_MODE)
         # مهلة رفع الملفات الوسائطية (فيديو/صوت/صور) لـ Local Bot API. الافتراضي 20 ثانية
         # قليل جداً لملفات كبيرة (80+ ميكا) خصوصاً وقت ازدحام السيرفر، وكان يسبب
         # "telegram.error.TimedOut" أثناء send_video رغم إن الرفع كان شغال فعلياً بالخلفية.
