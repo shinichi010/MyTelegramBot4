@@ -8,7 +8,7 @@ import uuid
 import logging
 import requests
 
-from . import config
+from . import config, limits
 
 logger = logging.getLogger("tikhub")
 
@@ -94,9 +94,11 @@ def download_douyin_via_api(share_url: str) -> tuple[str, dict]:
     path = os.path.join(config.DOWNLOAD_DIR, f"{uuid.uuid4()}_douyin_api.mp4")
     with requests.get(media["download_url"], stream=True, timeout=60) as r:
         r.raise_for_status()
-        with open(path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 256):
-                f.write(chunk)
+        # فحص الحجم + مسح الملف الجزئي عند أي فشل (يرفع FileTooLargeError لو كبير)
+        written = limits.stream_to_file(r, path)
+    if written == 0:
+        limits.remove_quietly(path)
+        raise RuntimeError("TikHub رجع ملف فاضي")
 
     meta = {
         "uploader": media["uploader"],
@@ -231,9 +233,11 @@ def download_rednote_via_api(share_url: str) -> tuple[str, dict]:
     path = os.path.join(config.DOWNLOAD_DIR, f"{uuid.uuid4()}_rednote_api.mp4")
     with requests.get(media["download_url"], stream=True, timeout=60) as r:
         r.raise_for_status()
-        with open(path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 256):
-                f.write(chunk)
+        # فحص الحجم + مسح الملف الجزئي عند أي فشل (يرفع FileTooLargeError لو كبير)
+        written = limits.stream_to_file(r, path)
+    if written == 0:
+        limits.remove_quietly(path)
+        raise RuntimeError("TikHub رجع ملف فاضي")
 
     meta = {
         "uploader": media["uploader"],
