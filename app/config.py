@@ -10,6 +10,31 @@ LOCAL_API_URL = f"http://{LOCAL_API_HOST}:{LOCAL_API_PORT}"
 BASE_URL = f"{LOCAL_API_URL}/bot"
 BASE_FILE_URL = f"{LOCAL_API_URL}/file/bot"
 
+# --- Local mode: نمرر لسيرفر Local Bot API *مسار* الملف (file://) فيقراه مباشرة من القرص، بدل ما
+# مكتبة البوت تحمّل الفيديو كله بالرام وترفعه بايتات (كان يسبب نفاد الرام على 512 ميكا).
+# اذا صار اي خلل برفع الملفات، حط TG_LOCAL_MODE=0 ويرجع للسلوك القديم بدون تعديل كود.
+LOCAL_MODE = os.environ.get("TG_LOCAL_MODE", "1") != "0"
+
+# --- مهلة انتظار اكتمال رفع ملف لتليگرام (بالثواني). مع local mode كل وقت الرفع يكون
+# "انتظار رد" من السيرفر المحلي، فلازم تكون كبيرة بما يكفي لأكبر ملف. ---
+UPLOAD_TIMEOUT_SECONDS = int(os.environ.get("UPLOAD_TIMEOUT_SECONDS", "600"))
+
+# --- أقصى عدد روابط ننفذه من رسالة وحدة (الباقي يتجاهل مع تنبيه). 0 = بدون حد. الأدمن معفى. ---
+MAX_LINKS_PER_MESSAGE = int(os.environ.get("MAX_LINKS_PER_MESSAGE", "5"))
+
+# --- كاش بالذاكرة لقراءات القاعدة المتكررة (رسائل، إعدادات، حظر، لغة...). كل تعديل من البوت نفسه
+# يمسح الكاش المعني فوراً، والمدة هذي فقط شبكة أمان. 0 = بدون كاش. ---
+DB_CACHE_TTL_SECONDS = int(os.environ.get("DB_CACHE_TTL_SECONDS", "60"))
+
+# --- كم يوم نحتفظ بسجل الروابط (collection links) قبل ما MongoDB يمسحه تلقائياً (TTL index).
+# تنبيه: احصائيات "عدد الروابط" و"أكثر المستخدمين" تحسب من هذا السجل، فتصير ضمن هذي المدة بس.
+# 0 = نحتفظ بكل شي للأبد (بدون TTL). ---
+LINKS_RETENTION_DAYS = int(os.environ.get("LINKS_RETENTION_DAYS", "180"))
+
+# --- كم ثانية نحتفظ بنتيجة yt-dlp extract_info (بدون تحميل) حتى التحقق/الجودات/المعاينة/الرابط
+# المباشر لنفس الرابط تستخدم استخراج واحد بدل 3-4. 0 = بدون كاش. ---
+EXTRACT_CACHE_TTL_SECONDS = int(os.environ.get("EXTRACT_CACHE_TTL_SECONDS", "120"))
+
 # --- منفذ الويب المطلوب من Render (متغير PORT يجيهه رندر تلقائياً) ---
 PORT = int(os.environ.get("PORT", "10000"))
 
@@ -19,6 +44,11 @@ EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 
 # --- فترة البينك الذاتي بالثواني (افتراضي كل 10 دقايق) ---
 PING_INTERVAL = int(os.environ.get("PING_INTERVAL", "840"))
+
+# --- رسائل أقدم من هذي المدة (بالثواني) تتجاهلها لما توصل متأخرة (بعد إعادة تشغيل/انقطاع) ---
+# بدل ما نرمي كل التحديثات المعلقة (drop_pending_updates) اللي كانت ترمي حتى تحديثات الدفع.
+# 0 = ما نتجاهل شي.
+STALE_MESSAGE_SECONDS = int(os.environ.get("STALE_MESSAGE_SECONDS", "600"))
 
 # --- مجلد التحميل المؤقت ---
 DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", "/tmp/downloads")
