@@ -5,10 +5,12 @@ import time
 import uuid
 import asyncio
 import logging
+import threading
 import traceback
 import yt_dlp
+from collections import OrderedDict
 
-from . import config, alipay, douyin_web
+from . import config, alipay, douyin_web, limits
 
 X_PATTERN = re.compile(r"(https?://)?(www\.)?(twitter\.com|x\.com)/\S+", re.IGNORECASE)
 DOUYIN_PATTERN = re.compile(r"(https?://)?(www\.|v\.)?(douyin\.com|iesdouyin\.com)/\S+", re.IGNORECASE)
@@ -224,6 +226,45 @@ def _douyin_debug_fail(stage: str, platform: str, url: str):
         pass
 
 
+# كاش قصير لنتيجة extract_info(download=False): نفس الرابط كان يُستخرج 3-4 مرات (تحقق، جودات، معاينة،
+# رابط مباشر) بنفس الخيارات بالضبط. القراء كلهم يقرون المعلومات بدون تعديل. *خطوة التحميل نفسها ما
+# تستخدم هذا الكاش* (تستخرج من جديد) حتى ما نعتمد على إعادة استعمال معلومات yt-dlp الداخلية.
+_INFO_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_INFO_CACHE_LOCK = threading.Lock()
+_INFO_CACHE_MAX = 32  # كل مدخل ممكن يكون عشرات الكيلوبايتات، فنحدد العدد
+
+
+def clear_info_cache():
+    with _INFO_CACHE_LOCK:
+        _INFO_CACHE.clear()
+
+
+def _extract_info_cached(url: str, platform: str) -> dict:
+    """ydl.extract_info(url, download=False) مع كاش بالذاكرة لمدة EXTRACT_CACHE_TTL_SECONDS.
+    الفشل ما ينخزن (المحاولة التالية تجرب من جديد). تنفذ داخل thread."""
+    ttl = config.EXTRACT_CACHE_TTL_SECONDS
+    key = (platform, url)
+    if ttl > 0:
+        with _INFO_CACHE_LOCK:
+            item = _INFO_CACHE.get(key)
+            if item is not None:
+                if time.monotonic() - item[0] <= ttl:
+                    _INFO_CACHE.move_to_end(key)
+                    return item[1]
+                _INFO_CACHE.pop(key, None)
+    opts = _base_opts()
+    opts.update(_platform_opts(platform))
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if ttl > 0 and info:
+        with _INFO_CACHE_LOCK:
+            _INFO_CACHE[key] = (time.monotonic(), info)
+            _INFO_CACHE.move_to_end(key)
+            while len(_INFO_CACHE) > _INFO_CACHE_MAX:
+                _INFO_CACHE.popitem(last=False)
+    return info
+
+
 def _entries_of(info: dict) -> list[dict]:
     """يرجع كل الفيديوهات/العناصر بمنشور واحد (thread/gallery) كلستة."""
     if info.get("entries"):
@@ -246,10 +287,7 @@ async def list_qualities(url: str, platform: str = "x"):
     ويدعم اكثر من فيديو بنفس الرابط. مستخدمة حالياً لـ X بس (باقي المنصات تنزل تلقائياً)."""
 
     def _extract():
-        opts = _base_opts()
-        opts.update(_platform_opts(platform))
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=False)
+        return _extract_info_cached(url, platform)
 
     info = await asyncio.to_thread(_extract)
     entries = _entries_of(info)
@@ -306,10 +344,7 @@ async def get_direct_url(url: str, platform: str, height: int = 0) -> str | None
     (نادر، ونتعامل معه بالكود اللي يستدعي هذي الدالة بالرجوع للتحميل العادي)."""
 
     def _extract():
-        opts = _base_opts()
-        opts.update(_platform_opts(platform))
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=False)
+        return _extract_info_cached(url, platform)
 
     info = await asyncio.to_thread(_extract)
     entries = _entries_of(info)
@@ -381,6 +416,8 @@ async def download_video(url: str, platform: str, height: int = 0, on_stage=None
             "outtmpl": out_template,
             "merge_output_format": "mp4",
             "writethumbnail": False,
+            # يوقف التحميل بدري لو الحجم تجاوز حد البوت (بدل ما ينزل الملف كله وبعدين يترفض)
+            "progress_hooks": [limits.make_progress_hook()],
         })
         opts.update(_platform_opts(platform))
         _douyin_debug_start("download", platform, url, opts)
@@ -393,6 +430,10 @@ async def download_video(url: str, platform: str, height: int = 0, on_stage=None
 
     try:
         files, meta = await asyncio.to_thread(_download)
+    except limits.FileTooLargeError:
+        # أكبر من الحد: مو فشل. ننظف الجزئي ونطلع الخطأ مباشرة بدون محاولة الـ fallbacks
+        cleanup_by_prefix(prefix)
+        raise
     except Exception as yt_error:
         _douyin_debug_fail("download", platform, url)
         cleanup_by_prefix(prefix)  # ننظف اي ملفات جزئية/مؤقتة تركها الفشل (خصوصاً اثناء الدمج)
@@ -405,6 +446,13 @@ async def download_video(url: str, platform: str, height: int = 0, on_stage=None
             try:
                 web_files, web_meta = await asyncio.to_thread(douyin_web.download, url)
                 return _fix_extensions(web_files), web_meta
+            except douyin_web.DouyinWebError as web_error:
+                if web_error.stage == "size":
+                    # الـ web fallback وجد الملف أكبر من الحد: نبلغ المستخدم "كبير" بدل خطأ yt-dlp الأصلي
+                    raise limits.FileTooLargeError() from web_error
+                logging.getLogger("douyin_web").warning(
+                    "Douyin web fallback failed; keeping original yt-dlp error: %s", web_error
+                )
             except Exception as web_error:
                 logging.getLogger("douyin_web").warning(
                     "Douyin web fallback failed; keeping original yt-dlp error: %s", web_error
@@ -433,6 +481,7 @@ async def download_audio(url: str, platform: str) -> tuple[list[str], dict]:
         opts.update({
             "format": "bestaudio/best",
             "outtmpl": out_template,
+            "progress_hooks": [limits.make_progress_hook()],
             "postprocessors": [{
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
@@ -455,6 +504,9 @@ async def download_audio(url: str, platform: str) -> tuple[list[str], dict]:
 
     try:
         files, meta = await asyncio.to_thread(_download)
+    except limits.FileTooLargeError:
+        cleanup_by_prefix(prefix)
+        raise
     except Exception:
         _douyin_debug_fail("audio", platform, url)
         cleanup_by_prefix(prefix)
@@ -487,8 +539,7 @@ async def verify_link(url: str, platform: str) -> tuple[bool, str | None]:
         opts.update(_platform_opts(platform))
         _douyin_debug_start("verify", platform, url, opts)
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.extract_info(url, download=False)
+            _extract_info_cached(url, platform)
             return True, None
         except Exception as e:
             _douyin_debug_fail("verify", platform, url)
@@ -532,8 +583,7 @@ async def get_preview(url: str, platform: str) -> dict | None:
         opts.update(_platform_opts(platform))
         _douyin_debug_start("preview", platform, url, opts)
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
+            info = _extract_info_cached(url, platform)
         except Exception:
             _douyin_debug_fail("preview", platform, url)
             return None
