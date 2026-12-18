@@ -89,6 +89,10 @@ async def show_shop(update: Update, context: ContextTypes.DEFAULT_TYPE, resume: 
     lang = _lang(user.id)
     chat_id = update.effective_chat.id
 
+    if db.is_banned(user.id):
+        await context.bot.send_message(chat_id, db.get_message("user_banned", lang))
+        return
+
     if not wallet.payments_enabled():
         await context.bot.send_message(chat_id, db.get_message("shop_disabled", lang))
         return
@@ -109,6 +113,9 @@ async def handle_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = query.from_user
     lang = _lang(user.id)
     data = query.data
+    if db.is_banned(user.id):
+        await query.answer(db.get_message("user_banned", lang)[:190], show_alert=True)
+        return
     await query.answer()
 
     if data == "buy:close":
@@ -181,6 +188,9 @@ async def handle_pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE
         await q.answer(ok=False, error_message=db.get_message(key, lang))
 
     try:
+        if db.is_banned(q.from_user.id):
+            await reject("pay_unavailable")
+            return
         parts = q.invoice_payload.split(":")
         if len(parts) < 4 or parts[0] != "buy":
             await reject("pay_invalid_invoice")
@@ -207,6 +217,31 @@ async def handle_pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE
     await q.answer(ok=True)
 
 
+async def _payment_not_credited(context, msg, user, pay, platform: str, credits: int, lang: str, reason: str):
+    """دفعة نجحت عند تليگرام لكن ما قدرنا نسجلها او نضيف رصيدها: نسجلها بالـ logs دائماً،
+    نبلغ الأدمن بكل التفاصيل (يضيف الرصيد يدوياً من /admin او يسترجع النجوم)، ونطمّن المستخدم."""
+    charge_id = pay.telegram_payment_charge_id
+    logger.error(
+        "PAYMENT NOT CREDITED user=%s platform=%s credits=%s stars=%s charge_id=%s reason=%s",
+        user.id, platform, credits, pay.total_amount, charge_id, reason,
+    )
+    uname = f"@{user.username}" if user.username else "—"
+    await _notify(
+        context,
+        f"🚨 دفعة نجحت بس ما انضاف رصيدها!\n"
+        f"👤 {user.full_name} ({uname})\n🆔 {user.id}\n"
+        f"📦 {credits} تحميل — {pname(platform, 'ar')}\n"
+        f"⭐ {pay.total_amount} نجمة\n"
+        f"🧾 charge_id: {charge_id}\n"
+        f"السبب: {reason[:300]}\n\n"
+        f"أضف الرصيد يدوياً من /admin ← 💰 الأرصدة، او استرجع النجوم عبر refund_star_payment.",
+    )
+    try:
+        await msg.reply_text(db.get_message("pay_unknown_payload", lang))
+    except Exception:
+        logger.exception("failed to reply to user about uncredited payment")
+
+
 async def handle_successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     user = update.effective_user
@@ -225,9 +260,20 @@ async def handle_successful_payment(update: Update, context: ContextTypes.DEFAUL
         await msg.reply_text(db.get_message("pay_unknown_payload", lang))
         return
 
-    ok, balance = wallet.add_purchase(
-        user.id, platform, credits, pay.total_amount, pay.telegram_payment_charge_id
-    )
+    # القاعدة طايحة: add_purchase ترجع (False, 0) وكانت تنفهم "دفعة مكررة" ويسكت البوت - بينما
+    # المستخدم دفع فعلاً. هنا نفرق ونبلغ الأدمن حتى ما تضيع الفلوس بصمت.
+    if not db.is_connected():
+        await _payment_not_credited(context, msg, user, pay, platform, credits, lang, "database not connected")
+        return
+
+    try:
+        ok, balance = wallet.add_purchase(
+            user.id, platform, credits, pay.total_amount, pay.telegram_payment_charge_id
+        )
+    except Exception as e:
+        logger.exception("add_purchase failed")
+        await _payment_not_credited(context, msg, user, pay, platform, credits, lang, f"{type(e).__name__}: {e}")
+        return
     if not ok:
         # دفعة مكررة (تليگرام أعاد الإرسال): ما نضيف مرة ثانية
         return
