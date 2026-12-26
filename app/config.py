@@ -29,7 +29,7 @@ DB_CACHE_TTL_SECONDS = int(os.environ.get("DB_CACHE_TTL_SECONDS", "60"))
 # --- كم يوم نحتفظ بسجل الروابط (collection links) قبل ما MongoDB يمسحه تلقائياً (TTL index).
 # تنبيه: احصائيات "عدد الروابط" و"أكثر المستخدمين" تحسب من هذا السجل، فتصير ضمن هذي المدة بس.
 # 0 = نحتفظ بكل شي للأبد (بدون TTL). ---
-LINKS_RETENTION_DAYS = int(os.environ.get("LINKS_RETENTION_DAYS", "0"))
+LINKS_RETENTION_DAYS = int(os.environ.get("LINKS_RETENTION_DAYS", "180"))
 
 # --- كم ثانية نحتفظ بنتيجة yt-dlp extract_info (بدون تحميل) حتى التحقق/الجودات/المعاينة/الرابط
 # المباشر لنفس الرابط تستخدم استخراج واحد بدل 3-4. 0 = بدون كاش. ---
@@ -49,6 +49,14 @@ PING_INTERVAL = int(os.environ.get("PING_INTERVAL", "840"))
 # بدل ما نرمي كل التحديثات المعلقة (drop_pending_updates) اللي كانت ترمي حتى تحديثات الدفع.
 # 0 = ما نتجاهل شي.
 STALE_MESSAGE_SECONDS = int(os.environ.get("STALE_MESSAGE_SECONDS", "600"))
+
+# --- التوازي ---
+# كم تحديث (رسالة/زر) يعالجه البوت بنفس الوقت. 1 = السلوك القديم (وحدة وحدة).
+CONCURRENT_UPDATES = max(1, int(os.environ.get("CONCURRENT_UPDATES", "256")))
+# كم تحميل/رفع بنفس الوقت لكل البوت (الرام 512 ميكا، فلا ترفعها كثير). 0 = بدون حد.
+MAX_PARALLEL_DOWNLOADS = int(os.environ.get("MAX_PARALLEL_DOWNLOADS", "2"))
+# أقصى طلبات شغالة/منتظرة لنفس المستخدم (الأدمن معفى). 0 = بدون حد.
+MAX_PENDING_PER_USER = int(os.environ.get("MAX_PENDING_PER_USER", "3"))
 
 # --- مجلد التحميل المؤقت ---
 DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", "/tmp/downloads")
