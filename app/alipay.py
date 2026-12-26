@@ -324,7 +324,7 @@ def fetch_info(url: str) -> dict:
     info["meta"]["webpage_url"] = url
 
     if len(_info_cache) >= _INFO_CACHE_MAX:
-        for k in [k for k, (ts, _) in _info_cache.items() if now - ts >= _INFO_TTL_SEC]:
+        for k in [k for k, (ts, _) in list(_info_cache.items()) if now - ts >= _INFO_TTL_SEC]:
             _info_cache.pop(k, None)
         if len(_info_cache) >= _INFO_CACHE_MAX:
             _info_cache.clear()
