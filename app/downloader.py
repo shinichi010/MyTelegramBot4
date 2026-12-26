@@ -5,6 +5,7 @@ import time
 import uuid
 import asyncio
 import logging
+import io
 import threading
 import traceback
 import yt_dlp
@@ -87,8 +88,14 @@ def _platform_opts(platform: str) -> dict:
     """خيارات إضافية خاصة بمنصة معينة (كوكيز، هيدرز خاصة تتطلبها بعض المواقع)."""
     opts = {}
     cookie_file = _cookie_file_for(platform)
-    if cookie_file:
-        opts["cookiefile"] = cookie_file
+    if cookie_file and os.path.isfile(cookie_file):
+        # نعطي yt-dlp نسخة بالذاكرة مو مسار الملف: هو يعيد *كتابة* ملف الكوكيز عند الإغلاق، ولما
+        # طلبين يشتغلون بنفس الوقت ممكن يخربون الملف.
+        try:
+            with open(cookie_file, "r", encoding="utf-8") as f:
+                opts["cookiefile"] = io.StringIO(f.read())
+        except (OSError, UnicodeError) as e:
+            logging.getLogger("downloader").warning("cannot read cookie file for %s: %s", platform, e)
     if platform == "bilibili":
         # Bilibili أحياناً يرفض الطلب بدون هذول (خطأ 412 Precondition Failed)
         opts["http_headers"] = {
@@ -121,6 +128,8 @@ def _douyin_debug_scrub(text: str) -> str:
 
 def _douyin_debug_cookie_file(path) -> str:
     """وصف هيكلي لملف الكوكيز (أرقام وحالات بس - ما يطبع محتوى ولا اسماء ولا قيم)."""
+    if isinstance(path, io.StringIO):
+        path = config.DOUYIN_COOKIES_FILE
     if not path:
         return "cookiefile=None (yt-dlp will run WITHOUT cookies)"
     if not os.path.isfile(path):
