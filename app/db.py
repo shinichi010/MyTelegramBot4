@@ -306,6 +306,18 @@ DEFAULT_MESSAGES = {
         "ar": "📋 لقيت {count} روابط بالرسالة، راح انزلهن وحدة وحدة بالترتيب.",
         "en": "📋 Found {count} links in the message, I'll download them one by one in order.",
     },
+    "queue_busy": {
+        "ar": "⏳ اكو تحميلات شغالة هسه، دورك رقم {position}. راح يبدأ تلقائياً 🙏",
+        "en": "⏳ Other downloads are running, you're number {position} in line. It will start automatically 🙏",
+    },
+    "user_busy": {
+        "ar": "⏳ عندك طلبات شغالة بعد. انتظر تخلص وبعدين ابعث الرابط مرة ثانية 🙏",
+        "en": "⏳ You still have requests running. Wait for them to finish, then send the link again 🙏",
+    },
+    "unexpected_error": {
+        "ar": "😕 صار خطأ غير متوقع، جرب مرة ثانية بعد شوي.",
+        "en": "😕 Something unexpected went wrong, please try again in a moment.",
+    },
     "too_many_links": {
         "ar": "⚠️ الرسالة فيها روابط كثيرة. راح انزل أول {max} روابط بس، وتجاهلت {skipped}. ابعث الباقي بعد ما أخلص 🙏",
         "en": "⚠️ Too many links in one message. I'll process the first {max} only and skipped {skipped}. Send the rest after I finish 🙏",
