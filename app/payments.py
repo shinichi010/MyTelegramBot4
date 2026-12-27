@@ -13,7 +13,7 @@ import uuid
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 from telegram.ext import ContextTypes
 
-from . import config, db, wallet
+from . import extras, config, db, wallet
 
 logger = logging.getLogger("payments")
 
@@ -109,14 +109,23 @@ async def show_shop(update: Update, context: ContextTypes.DEFAULT_TYPE, resume: 
 # ---------- معالجة أزرار المتجر ----------
 
 async def handle_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
+    query = extras.DeferredAnswer(update.callback_query)
+    try:
+        await _handle_buy(update, context, query)
+    finally:
+        try:
+            await query.answer()
+        except Exception:
+            pass
+
+
+async def _handle_buy(update: Update, context: ContextTypes.DEFAULT_TYPE, query):
     user = query.from_user
     lang = _lang(user.id)
     data = query.data
     if db.is_banned(user.id):
         await query.answer(db.get_message("user_banned", lang)[:190], show_alert=True)
         return
-    await query.answer()
 
     if data == "buy:close":
         try:
@@ -163,7 +172,7 @@ async def handle_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         desc = db.get_message("invoice_desc", lang, credits=pkg["credits"], platform=name)
 
         # payload قصير ≤128 بايت. نتحقق منه مرة ثانية عند الدفع.
-        payload = f"buy:{platform}:{idx}:{user.id}:{uuid.uuid4().hex[:6]}"
+        payload = f"buy:{platform}:{idx}:{user.id}:{uuid.uuid4().hex[:6]}:{int(pkg['credits'])}"
         try:
             await context.bot.send_invoice(
                 chat_id=query.message.chat_id,
@@ -217,6 +226,13 @@ async def handle_pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE
     await q.answer(ok=True)
 
 
+def _md(value: str) -> str:
+    """اسم فيه _ او * كان يكسر Markdown فيضيع إشعار الشراء."""
+    for ch in ("_", "*", "`", "["):
+        value = value.replace(ch, "\\" + ch)
+    return value
+
+
 async def _payment_not_credited(context, msg, user, pay, platform: str, credits: int, lang: str, reason: str):
     """دفعة نجحت عند تليگرام لكن ما قدرنا نسجلها او نضيف رصيدها: نسجلها بالـ logs دائماً،
     نبلغ الأدمن بكل التفاصيل (يضيف الرصيد يدوياً من /admin او يسترجع النجوم)، ونطمّن المستخدم."""
@@ -250,8 +266,9 @@ async def handle_successful_payment(update: Update, context: ContextTypes.DEFAUL
 
     try:
         _, platform, idx, uid = pay.invoice_payload.split(":")[:4]
-        pkg = wallet.get_packages(platform)[int(idx)]
-        credits = int(pkg["credits"])
+        parts = pay.invoice_payload.split(":")
+        # الكمية محفوظة داخل الفاتورة نفسها (لو الأدمن عدّل الباقات بعد إصدارها ما تتغير)
+        credits = int(parts[5]) if len(parts) > 5 else int(wallet.get_packages(platform)[int(idx)]["credits"])
     except Exception:
         # دفع تم لكن payload مش مفهوم: لازم نبلغ الأدمن حتى ما تضيع فلوس المستخدم
         logger.exception("successful_payment with bad payload: %s", pay.invoice_payload)
@@ -286,7 +303,7 @@ async def handle_successful_payment(update: Update, context: ContextTypes.DEFAUL
     await _notify(
         context,
         f"💰 *عملية شراء جديدة*\n"
-        f"👤 {user.full_name} ({uname})\n🆔 `{user.id}`\n"
+        f"👤 {_md(user.full_name)} ({_md(uname)})\n🆔 `{user.id}`\n"
         f"📦 {credits} تحميل — {pname(platform, 'ar')}\n"
         f"⭐ {pay.total_amount} نجمة\n"
         f"🧾 `{pay.telegram_payment_charge_id}`",
