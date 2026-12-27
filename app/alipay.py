@@ -23,7 +23,7 @@ from . import config, limits
 
 logger = logging.getLogger("alipay")
 
-ALIPAY_PATTERN = re.compile(r"(https?://)?(www\.)?ur\.lepudding\.com/\S+", re.IGNORECASE)
+ALIPAY_PATTERN = re.compile(r"(https?://)?(www\.)?ur\.lepudding\.com/[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.IGNORECASE)
 
 API_URL = (
     "https://webgw-internet.alipay.com/contentservice/"
