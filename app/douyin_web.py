@@ -148,7 +148,6 @@ def _first_url(value):
 
 def _find_video_data(objects):
     """Return (direct_url, metadata) from embedded Douyin JSON."""
-    best = None
     for root in objects:
         for d in _walk(root):
             # Normal aweme structure: video.play_addr / video.download_addr.
@@ -172,7 +171,6 @@ def _find_video_data(objects):
                     "webpage_url": d.get("share_url") or "",
                 }
                 return u, meta
-            best = best or (video, d)
     return (None, None)
 
 
