@@ -1282,6 +1282,16 @@ def log_link(user_id: int, username: str, platform: str, url: str):
     })
 
 
+def export_money_data() -> dict:
+    """المدفوعات والأرصدة (للنسخ الاحتياطي: Atlas المجاني ما يسوي backup)."""
+    if not is_connected():
+        return {"transactions": [], "wallets": []}
+    return {
+        "transactions": list(_db.transactions.find({}, {"_id": 0})),
+        "wallets": list(_db.wallets.find({}, {"_id": 0})),
+    }
+
+
 def export_links_text(limit: int = 2000) -> str:
     """يبني نص فيه كل الروابط المسجلة، جاهز يرسل كملف."""
     if not is_connected():
