@@ -64,9 +64,6 @@ def _now():
     return datetime.now(timezone.utc)
 
 
-def _col(name: str):
-    return getattr(db._db, name) if db.is_connected() else None
-
 
 def init_indexes():
     if not db.is_connected():
