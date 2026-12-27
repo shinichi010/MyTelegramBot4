@@ -22,7 +22,7 @@ from . import config, limits
 logger = logging.getLogger("wechat")
 
 WECHAT_PATTERN = re.compile(
-    r"(https?://)?(www\.)?weixin\.qq\.com/sph/\S+", re.IGNORECASE
+    r"(https?://)?(www\.)?weixin\.qq\.com/sph/[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.IGNORECASE
 )
 
 TIKHUB_BASE = "https://api.tikhub.io/api/v1/wechat_channels/v2"
