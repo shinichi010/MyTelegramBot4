@@ -9,7 +9,7 @@ import logging
 from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
 from telegram.ext import ContextTypes
 
-from . import config, db, wallet, payments, tikhub
+from . import config, db, wallet, payments
 
 logger = logging.getLogger("admin_wallet")
 
