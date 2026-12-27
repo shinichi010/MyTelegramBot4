@@ -43,7 +43,7 @@ PORT = int(os.environ.get("PORT", "10000"))
 EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 
 # --- فترة البينك الذاتي بالثواني (افتراضي كل 10 دقايق) ---
-PING_INTERVAL = int(os.environ.get("PING_INTERVAL", "840"))
+PING_INTERVAL = int(os.environ.get("PING_INTERVAL", "600"))
 
 # --- رسائل أقدم من هذي المدة (بالثواني) تتجاهلها لما توصل متأخرة (بعد إعادة تشغيل/انقطاع) ---
 # بدل ما نرمي كل التحديثات المعلقة (drop_pending_updates) اللي كانت ترمي حتى تحديثات الدفع.
@@ -57,6 +57,9 @@ CONCURRENT_UPDATES = max(1, int(os.environ.get("CONCURRENT_UPDATES", "256")))
 MAX_PARALLEL_DOWNLOADS = int(os.environ.get("MAX_PARALLEL_DOWNLOADS", "2"))
 # أقصى طلبات شغالة/منتظرة لنفس المستخدم (الأدمن معفى). 0 = بدون حد.
 MAX_PENDING_PER_USER = int(os.environ.get("MAX_PENDING_PER_USER", "3"))
+
+# --- كل كم يوم يرسل البوت للأدمن نسخة احتياطية من المدفوعات والأرصدة. 0 = معطل (يبقى أمر /backup). ---
+BACKUP_INTERVAL_DAYS = int(os.environ.get("BACKUP_INTERVAL_DAYS", "7"))
 
 # --- مجلد التحميل المؤقت ---
 DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", "/tmp/downloads")
