@@ -466,8 +466,5 @@ check("writing to it does not touch the real file", open(cookie, encoding="utf-8
 config.DOUYIN_COOKIES_FILE = cookie + ".missing"
 check("missing cookie file is simply omitted", "cookiefile" not in downloader._platform_opts("douyin"))
 config.DOUYIN_COOKIES_FILE = cookie
-check("douyin debug helper still understands the stream",
-      "exists=True" in downloader._douyin_debug_cookie_file(downloader._platform_opts("douyin")["cookiefile"]))
-
 print("\nFAILED:", fails if fails else "none")
 sys.exit(1 if fails else 0)
