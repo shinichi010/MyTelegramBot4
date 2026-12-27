@@ -14,7 +14,7 @@ from telegram.ext import (
     MessageHandler, CallbackQueryHandler, ContextTypes, filters, PreCheckoutQueryHandler,
 )
 
-from . import config, downloader, db, tikhub, wechat, wallet, payments, admin_wallet, limits, jobs
+from . import config, downloader, db, tikhub, wechat, wallet, payments, admin_wallet, limits, jobs, extras
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("bot")
@@ -750,17 +750,28 @@ ALLOWED_REACTIONS = [
 REACTION_DEFAULTS = {"received": "👀", "success": "👍", "failure": "👎", "no_link": "🤡"}
 
 
+_REACTION_WARNED: set = set()
+# الرسالة الأصلية لكل طلب معلق (حتى الرياكشن يرجع عليها بعد إعادة المحاولة/الشراء/اختيار الجودة)
+RETRY_ORIGIN: dict = {}
+PENDING_ORIGIN: dict = {}
+RESUME_ORIGIN: dict = {}
+
+
 async def _set_link_reaction(context, message, kind: str):
     """يحط/يبدّل رياكشن على رسالة الرابط الأصلية. kind: received/success/failure.
     ما يفعل شي لو الميزة موقفة، والفشل بالطلب نفسه (رسالة قديمة، لا صلاحية...) يُتجاهل بأمان
     بدون ما يوقف عملية التحميل - الرياكشن زينة، مو خطوة أساسية بالعملية."""
+    message, kind = extras.resolve_reaction(message, kind)
     if not message or not db.get_setting("link_reactions_enabled", True):
         return
     emoji = db.get_setting(f"link_reaction_{kind}", REACTION_DEFAULTS[kind])
     try:
         await context.bot.set_message_reaction(message.chat_id, message.message_id, reaction=[emoji])
     except Exception:
-        logger.debug(f"failed to set '{kind}' reaction (ignored)")
+        # مرة وحدة لكل محادثة (مثلاً مجموعة مقيّدة الرياكشنات) حتى تعرف السبب بدون ما يمتلي اللوغ
+        if message.chat_id not in _REACTION_WARNED:
+            _REACTION_WARNED.add(message.chat_id)
+            logger.warning("failed to set '%s' reaction in chat %s (further failures are silent)", kind, message.chat_id)
 
 
 
@@ -1000,11 +1011,20 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
+    query = extras.DeferredAnswer(update.callback_query)
+    try:
+        await _admin_callback_body(update, context, query)
+    finally:
+        try:
+            await query.answer()  # لو ما انرسل تنبيه، نوقف دائرة التحميل بالزر
+        except Exception:
+            pass
+
+
+async def _admin_callback_body(update: Update, context: ContextTypes.DEFAULT_TYPE, query):
     if not _is_admin(query.from_user.id):
         await query.answer("هذا القسم للأدمن بس 🚫", show_alert=True)
         return
-    await query.answer()
 
     data = query.data
 
@@ -1809,7 +1829,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 async with jobs.user_job(user.id, _pending_limit(user.id)):
                     for platform, url in redo_links:
-                        await _process_single_link(update, context, user, platform, url)
+                        with extras.reaction_target(update.message.reply_to_message, url):
+                            await _process_single_link(update, context, user, platform, url)
             except jobs.UserBusy:
                 await update.message.reply_text(db.get_message("user_busy", _lang(user.id)))
             return
@@ -1876,9 +1897,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not links:
         # رسالة بدون رابط (وليست نقطة إعادة تحميل، مستبعدة فوق أصلاً) - رياكشن 🤡 افتراضياً
-        await _set_link_reaction(context, update.message, "no_link")
-        # بالمجاميع/القنوات نتجاهل الرسائل العادية بصمت حتى ما نزعج المحادثة
+        # بالمجاميع/القنوات نتجاهل الرسائل العادية بصمت تماماً (بدون رياكشن ولا رد)
         if not is_group:
+            await _set_link_reaction(context, update.message, "no_link")
             await update.message.reply_text(db.get_message("unsupported_link", _lang(user.id)))
         return
 
@@ -1949,7 +1970,9 @@ async def _cancel_status_timer(task):
 async def _process_single_link(update, context, user, platform: str, url: str, fail_count: int = 0):
     try:
         async with jobs.user_job(user.id, _pending_limit(user.id)):
-            await _process_single_link_locked(update, context, user, platform, url, fail_count)
+            message = extras.current_message() or update.message
+            with extras.reaction_target(message, url):
+                await _process_single_link_locked(update, context, user, platform, url, fail_count)
     except jobs.UserBusy:
         await update.message.reply_text(db.get_message("user_busy", _lang(user.id)))
 
@@ -1988,8 +2011,7 @@ async def _process_single_link_locked(update, context, user, platform: str, url:
         await check_msg.delete()
         if not ok:
             report_id = await _report_error_to_dev(context, "التحقق من الرابط", user, platform, url, verify_error or "unknown verification failure")
-            if fail_count == 0:
-                await _set_link_reaction(context, update.message, "failure")
+            await _set_link_reaction(context, update.message, "failure")
             if _paid_offer_applies(platform):
                 # دويين/RedNote: بدل رسالة الخطأ العامة نعرض الطريقة المدفوعة مباشرة
                 # (التقرير للقناة انرسل فوق، والرياكشن انحط)
@@ -2043,6 +2065,7 @@ def _retry_keyboard(url: str, platform: str, fail_count: int = 1, lang: str = "a
     ملاحظة: yt-dlp يبقى أول محاولة دائماً، هذا التعديل بس للأزرار اللي تطلع بعد ما يفشل."""
     retry_id = uuid.uuid4().hex[:10]
     RETRY_PENDING[retry_id] = (url, platform, fail_count)
+    RETRY_ORIGIN[retry_id] = extras.current_message()
 
     show_fallback = (
         platform in FALLBACK_CAPABLE_PLATFORMS
@@ -2076,7 +2099,7 @@ async def _schedule_auto_delete(context, chat_id: int, message_id: int, setting_
         except Exception:
             pass  # ممكن الرسالة تكون انحذفت او تغيرت يدوياً - عادي نتجاهل
 
-    asyncio.create_task(_delete_later())
+    extras.spawn(_delete_later())
 
 
 async def _schedule_auto_delete_seconds(context, chat_id: int, message_id: int, seconds: int):
@@ -2088,7 +2111,7 @@ async def _schedule_auto_delete_seconds(context, chat_id: int, message_id: int, 
         except Exception:
             pass
 
-    asyncio.create_task(_delete_later())
+    extras.spawn(_delete_later())
 
 
 def _paid_offer_applies(platform: str) -> bool:
@@ -2167,7 +2190,8 @@ async def handle_retry(update: Update, context: ContextTypes.DEFAULT_TYPE):
         callback_query=None,
     )
     try:
-        await _process_single_link(fake_update, context, user, platform, url, fail_count)
+        with extras.reaction_target(RETRY_ORIGIN.pop(retry_id, None), url):
+            await _process_single_link(fake_update, context, user, platform, url, fail_count)
     finally:
         # نحذف رسالة "جاري إعادة المحاولة" دائماً بعد انتهاء المعالجة (نجحت او فشلت او
         # حتى انرمى استثناء غير متوقع) - كانت تبقى عالقة للأبد لأن دوال المعالجة ترد
@@ -2219,6 +2243,7 @@ async def _show_fallback_prompt(context, chat_id: int, user, url: str, platform:
     def _cancel_btn(cid):
         return InlineKeyboardButton(db.get_message("btn_cancel", lang), callback_data=f"fbcancel:{cid}")
 
+    origin_msg = origin_msg or extras.current_message()
     confirm_id = uuid.uuid4().hex[:10]
     use_label = db.get_message("btn_use_fallback", lang)
 
@@ -2252,6 +2277,7 @@ async def _show_fallback_prompt(context, chat_id: int, user, url: str, platform:
     elif pay_on:
         # ما عنده شي: نعرض زر شراء، ونحفظ الرابط حتى نكمل تلقائياً بعد الدفع
         payments.RESUME_AFTER_PURCHASE[user.id] = (url, platform)
+        RESUME_ORIGIN[user.id] = origin_msg
         if after_free_failure:
             text = db.get_message("free_failed_no_credit", lang, free_limit=wallet.get_weekly_free_limit(platform))
         else:
@@ -2304,7 +2330,8 @@ async def handle_fallback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer(db.get_message("fallback_disabled", lang), show_alert=True)
         return
 
-    await _show_fallback_prompt(context, query.message.chat_id, user, url, platform, edit_message=query.message)
+    await _show_fallback_prompt(context, query.message.chat_id, user, url, platform, edit_message=query.message,
+                                origin_msg=RETRY_ORIGIN.pop(retry_id, None))
 
 
 async def handle_fallback_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2330,7 +2357,8 @@ async def handle_fallback_cancel(update: Update, context: ContextTypes.DEFAULT_T
 async def _run_fallback_download(update, context, user, chat_id: int, url: str, platform: str, origin_msg=None):
     # قفل المستخدم يشمل فحص الرصيد + التحميل + الخصم، فما يصير تحميلين برصيد واحد
     async with jobs.user_job(user.id), jobs.download_slot(_queue_notice(context, chat_id, user.id)):
-        await _fallback_download_in_slot(update, context, user, chat_id, url, platform, origin_msg)
+        with extras.reaction_target(origin_msg, url):
+            await _fallback_download_in_slot(update, context, user, chat_id, url, platform, origin_msg)
 
 
 async def _fallback_download_in_slot(update, context, user, chat_id: int, url: str, platform: str, origin_msg=None):
@@ -2350,9 +2378,11 @@ async def _fallback_download_in_slot(update, context, user, chat_id: int, url: s
 
         if not _check_size_ok(files):
             await status.edit_text(db.get_message("file_too_large", lang, max_size=_max_file_size_mb()))
+            await _set_link_reaction(context, origin_msg, "failure")
             return
         if not _size_limit_allows(user.id, _total_size(files)):
             await status.edit_text(_size_limit_message(lang))
+            await _set_link_reaction(context, origin_msg, "failure")
             return
 
         await status.delete()
@@ -2387,6 +2417,7 @@ async def _fallback_download_in_slot(update, context, user, chat_id: int, url: s
         except Exception:
             logger.exception("tikhub balance check failed (ignored)")
     except limits.FileTooLargeError:
+        await _set_link_reaction(context, origin_msg, "failure")
         # أكبر من الحد: مو فشل، وما ينخصم رصيد (الخصم بعد نجاح الإرسال فقط)
         try:
             await status.edit_text(db.get_message("file_too_large", lang, max_size=_max_file_size_mb()))
@@ -2394,6 +2425,7 @@ async def _fallback_download_in_slot(update, context, user, chat_id: int, url: s
             pass
     except Exception as e:
         logger.exception(f"{platform} fallback download failed")
+        await _set_link_reaction(context, origin_msg, "failure")
         text = db.get_message("fallback_failed", lang)
         report_id = await _report_error_to_dev(context, "المحاولة البديلة", user, platform, url, str(e))
         markup = _report_button(report_id, lang)
@@ -2485,7 +2517,8 @@ async def handle_fallback_confirm(update: Update, context: ContextTypes.DEFAULT_
 async def _resume_after_purchase(update, context, url: str, platform: str):
     """يُستدعى تلقائياً بعد نجاح الدفع: يكمل تحميل الرابط اللي كان ينتظر بدون ما المستخدم يعيد إرساله."""
     user = update.effective_user
-    await _run_fallback_download(update, context, user, update.effective_chat.id, url, platform)
+    await _run_fallback_download(update, context, user, update.effective_chat.id, url, platform,
+                                 origin_msg=RESUME_ORIGIN.pop(user.id, None))
 
 
 async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2706,6 +2739,7 @@ async def _handle_x(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str
 
     req_id = uuid.uuid4().hex[:10]
     PENDING[req_id] = (url, platform)
+    PENDING_ORIGIN[req_id] = extras.current_message()
     # نحفظ الحجم المتوقع لكل دقة (استخرجناه أصلاً من yt-dlp هنا) حتى ما نحتاج نطلبه مرة ثانية
     # لما المستخدم يضغط الجودة - يفيد بالتحقق قبل التحميل لعرض الرابط المباشر (منصة X).
     PENDING_QUALITY_SIZES[req_id] = dict(quality_options)
@@ -2779,19 +2813,16 @@ async def _auto_download_in_slot(update: Update, context: ContextTypes.DEFAULT_T
             await _send_error_with_retry(
                 context, chat_id, msg, no_files_msg, url, platform, fail_count + 1, lang, update.effective_user
             )
-            if fail_count == 0:
-                await _set_link_reaction(context, update.message, "failure")
+            await _set_link_reaction(context, update.message, "failure")
             return
 
         if not _check_size_ok(files):
             await msg.edit_text(db.get_message("file_too_large", lang, max_size=_max_file_size_mb()))
-            if fail_count == 0:
-                await _set_link_reaction(context, update.message, "failure")
+            await _set_link_reaction(context, update.message, "failure")
             return
         if not _size_limit_allows(update.effective_user.id, _total_size(files)):
             await msg.edit_text(_size_limit_message(lang))
-            if fail_count == 0:
-                await _set_link_reaction(context, update.message, "failure")
+            await _set_link_reaction(context, update.message, "failure")
             return
 
         if _total_size(files) >= _heavy_threshold_bytes():
@@ -2820,8 +2851,7 @@ async def _auto_download_in_slot(update: Update, context: ContextTypes.DEFAULT_T
             )]])
         _maybe_trigger_size_limit(update.effective_user.id, _total_size(files))
         _record_download_success(platform)
-        if fail_count == 0:
-            await _set_link_reaction(context, update.message, "success")
+        await _set_link_reaction(context, update.message, "success")
         try:
             await _send_post_info(context, chat_id, update.effective_user.id, meta, len(files), reply_markup=audio_btn)
         except Exception:
@@ -2834,8 +2864,7 @@ async def _auto_download_in_slot(update: Update, context: ContextTypes.DEFAULT_T
             await msg.edit_text(db.get_message("file_too_large", lang, max_size=_max_file_size_mb()))
         except Exception:
             pass
-        if fail_count == 0:
-            await _set_link_reaction(context, update.message, "failure")
+        await _set_link_reaction(context, update.message, "failure")
     except Exception as e:
         await _cancel_status_timer(slow_status_task)  # لا نكتب فوق رسالة الخطأ وأزرارها
         logger.exception(f"{platform} download failed")
@@ -2844,8 +2873,7 @@ async def _auto_download_in_slot(update: Update, context: ContextTypes.DEFAULT_T
             context, chat_id, msg, str(e), url, platform, fail_count + 1, lang, update.effective_user,
             error_key=getattr(e, "message_key", None),
         )
-        if fail_count == 0:
-            await _set_link_reaction(context, update.message, "failure")
+        await _set_link_reaction(context, update.message, "failure")
     finally:
         await _cancel_status_timer(slow_status_task)
         downloader.cleanup(files)
@@ -2908,7 +2936,8 @@ async def handle_quality_choice(update: Update, context: ContextTypes.DEFAULT_TY
         chat_id = query.message.chat_id
         # نحفظ مرجع رسالة المستخدم الأصلية (قبل ما نحذف رسالة قائمة الجودات تحت) حتى نقدر
         # نبدّل رياكشنها لنجاح/فشل لما تنحسم النتيجة - reply_text تضبط reply_to_message تلقائياً.
-        original_msg = getattr(query.message, "reply_to_message", None)
+        original_msg = PENDING_ORIGIN.pop(req_id, None) or getattr(query.message, "reply_to_message", None)
+        extras.set_target(original_msg, url)
         files = []
         took_heavy_slot = False
         x_big_file = False  # يتعدل لاحقاً فقط لو المنصة X وتجاوز حد الرابط المباشر بتخطي مدفوع
@@ -3099,6 +3128,27 @@ async def handle_audio_request(update: Update, context: ContextTypes.DEFAULT_TYP
             downloader.cleanup(files)
 
 
+async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_user.id):
+        return
+    await update.message.reply_text(await asyncio.to_thread(extras.health_report))
+
+
+async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_user.id):
+        return
+    if not db.is_connected():
+        await update.message.reply_text("قاعدة البيانات غير متصلة")
+        return
+    await extras.send_backup(context.bot)  # ينرسل لمحادثة الأدمن الخاصة فقط
+
+
+async def _start_maintenance(application):
+    dicts = [PENDING, PENDING_QUALITY_SIZES, PENDING_ORIGIN, RETRY_PENDING, RETRY_ORIGIN,
+             FALLBACK_CONFIRM_PENDING, FALLBACK_ORIGIN_MSG, RESUME_ORIGIN, PENDING_ERROR_REPORTS]
+    extras.spawn(extras.maintenance_loop(application.bot, dicts))
+
+
 def build_application() -> Application:
     limits.set_provider(_max_file_size_bytes)  # حد الحجم القابل للتعديل من /admin لكل وحدات التحميل
     app = (
@@ -3120,6 +3170,7 @@ def build_application() -> Application:
         # معالجة التحديثات بالتوازي (قبل كانت وحدة وحدة: تحميل واحد يوقف كل المستخدمين والدفع).
         # العدد كبير لأن الانتظار رخيص؛ الحد الفعلي للتحميلات هو MAX_PARALLEL_DOWNLOADS.
         .concurrent_updates(config.CONCURRENT_UPDATES)
+        .post_init(_start_maintenance)
         .build()
     )
 
@@ -3129,6 +3180,8 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("deeplink", deeplink_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("admin", admin_panel))
+    app.add_handler(CommandHandler("health", health_command))
+    app.add_handler(CommandHandler("backup", backup_command))
     app.add_handler(CommandHandler("sizebypass", sizebypass_command))
     app.add_handler(CommandHandler("unsizebypass", unsizebypass_command))
     app.add_handler(CommandHandler("xbypass", xbypass_command))
